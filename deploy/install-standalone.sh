@@ -3,7 +3,7 @@
 # Usage: sudo bash install-standalone.sh /path/to/repo [/path/to/db.json]
 set -euo pipefail
 SRC=${1:?repo path}; DB=${2:-}
-CERT=/etc/letsencrypt/live/seodashboard.tritorc.com
+CERT=/etc/letsencrypt/live/13-206-242-123.sslip.io
 [ -f $CERT/fullchain.pem ] || { echo "cert not found"; exit 1; }
 id mre >/dev/null 2>&1 || useradd -r -m -d /var/lib/mre -s /usr/sbin/nologin mre
 install -d -o mre -g mre /opt/mre-app /var/lib/mre/data
@@ -33,7 +33,7 @@ if [ ! -f /etc/nginx/mre.htpasswd ]; then
   PW=$(openssl rand -base64 12 | tr -d '/+=' | head -c 14)
   echo "admin:$(openssl passwd -apr1 "$PW")" > /etc/nginx/mre.htpasswd
   chmod 640 /etc/nginx/mre.htpasswd; chgrp www-data /etc/nginx/mre.htpasswd
-  printf 'user: admin\npassword: %s\nurl: https://seodashboard.tritorc.com:8443/\n' "$PW" > /root/mre-login.txt; chmod 600 /root/mre-login.txt
+  printf 'user: admin\npassword: %s\nurl: https://13-206-242-123.sslip.io:8443/\n' "$PW" > /root/mre-login.txt; chmod 600 /root/mre-login.txt
 fi
 cat > /etc/nginx/sites-available/mre <<N
 server {
