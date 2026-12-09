@@ -43,8 +43,6 @@ server {
   ssl_certificate_key $CERT/privkey.pem;
   server_tokens off;
   add_header X-Robots-Tag "noindex, nofollow" always;
-  auth_basic "Market Research Engine";
-  auth_basic_user_file /etc/nginx/mre.htpasswd;
   client_max_body_size 60m;
   location / { proxy_pass http://127.0.0.1:5177; proxy_set_header Host \$host; proxy_read_timeout 120s; }
 }

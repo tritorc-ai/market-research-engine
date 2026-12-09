@@ -34,7 +34,7 @@ function publicConn() {
 }
 
 // ---------- http helpers ----------
-const send = (res, code, body, type = "application/json") => { res.writeHead(code, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(type === "application/json" ? JSON.stringify(body) : body); };
+const send = (res, code, body, type = "application/json") => { res.writeHead(code, { "Content-Type": type, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY" }); res.end(type === "application/json" ? JSON.stringify(body) : body); };
 const body = req => new Promise(r => { let b = ""; req.on("data", c => b += c); req.on("end", () => { try { r(b ? JSON.parse(b) : {}); } catch { r({}); } }); });
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".svg": "image/svg+xml", ".json": "application/json" };
 
@@ -149,6 +149,95 @@ function reports(m, from, to, g) {
   return [...map].sort().map(([t, v]) => ({ t, v }));
 }
 
+// ---------- users, sessions, access ----------
+const crypto = require("crypto");
+const TABS = ["overview", "accounts", "signals", "projects", "coverage", "competitors", "trade", "sizing", "waterfall", "watchlist", "brief", "reports", "sources", "import"];
+const policyErr = p => (typeof p !== "string" || p.length < 8) ? "Password must be at least 8 characters." : !/[a-z]/.test(p) ? "Password needs a lowercase letter." : !/[A-Z]/.test(p) ? "Password needs an uppercase letter." : null;
+const hashPw = (pw, salt = crypto.randomBytes(16).toString("hex")) => ({ salt, hash: crypto.scryptSync(pw, salt, 64).toString("hex") });
+const checkPw = (u, pw) => { const h = crypto.scryptSync(String(pw), u.salt, 64), b = Buffer.from(u.hash, "hex"); return b.length === h.length && crypto.timingSafeEqual(b, h); };
+function tempPw() {
+  const U = "ABCDEFGHJKLMNPQRSTUVWXYZ", L = "abcdefghijkmnpqrstuvwxyz", D = "23456789", pick = s => s[crypto.randomInt(s.length)];
+  const a = [pick(U), pick(U), pick(L), pick(L), pick(L), pick(L), pick(D), pick(D), ...Array.from({ length: 2 }, () => pick(U + L + D))];
+  for (let i = a.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [a[i], a[j]] = [a[j], a[i]]; }
+  return a.join("");
+}
+let USERS = rd("users.json", null);
+const saveUsers = () => wr("users.json", USERS);
+if (!USERS || !USERS.users || !USERS.users.length) {
+  const t = tempPw(); USERS = { users: [{ id: uid(), username: "admin", name: "Administrator", role: "admin", ...hashPw(t), mustChange: true, tabs: TABS, canEdit: true, active: true, created: new Date().toISOString(), lastLogin: "" }] };
+  saveUsers();
+  try { fs.writeFileSync(path.join(DATA, "ADMIN-TEMP-PASSWORD.txt"), `username: admin\ntemporary password: ${t}\nYou must change it at first sign-in. Delete this file after.\n`, { mode: 0o600 }); } catch {}
+  console.log("First run: admin account created. Temporary password is in " + path.join(DATA, "ADMIN-TEMP-PASSWORD.txt"));
+}
+const pubUser = u => ({ id: u.id, username: u.username, name: u.name, role: u.role, mustChange: !!u.mustChange, tabs: u.role === "admin" ? TABS : (u.tabs || []), canEdit: u.role === "admin" || !!u.canEdit, active: u.active !== false, lastLogin: u.lastLogin || "", created: u.created || "" });
+const SESS = new Map(), FAILS = new Map(), TTL = 12 * 3600e3;
+const cookies = req => Object.fromEntries((req.headers.cookie || "").split(";").map(c => c.trim().split(/=(.*)/s).slice(0, 2)).filter(x => x[0]));
+function sessionUser(req) {
+  const t = cookies(req).mre_sid, s = t && SESS.get(t); if (!s) return null;
+  if (s.exp < Date.now()) { SESS.delete(t); return null; }
+  const u = USERS.users.find(x => x.id === s.uid); if (!u || u.active === false) { SESS.delete(t); return null; }
+  s.exp = Date.now() + TTL; return u;
+}
+const killSessions = (id, keep) => { for (const [t, s] of SESS) if (s.uid === id && t !== keep) SESS.delete(t); };
+const clientIp = req => req.headers["cf-connecting-ip"] || String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress;
+const isHttps = req => req.headers["x-forwarded-proto"] === "https" || /"https"/.test(req.headers["cf-visitor"] || "");
+const setCookie = (res, req, val, maxAge) => res.setHeader("Set-Cookie", `mre_sid=${val}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}` + (isHttps(req) ? "; Secure" : ""));
+const sendJ = (res, code, b) => send(res, code, b);
+const cleanTabs = t => Array.isArray(t) ? t.filter(x => TABS.includes(x)) : [];
+const admins = () => USERS.users.filter(u => u.role === "admin" && u.active !== false);
+
+async function authRoute(req, res, seg, m, me) {
+  const a = seg[1];
+  if (a === "login" && m === "POST") {
+    const b = await body(req), name = String(b.username || "").trim().toLowerCase(), key = clientIp(req) + "|" + name, f = FAILS.get(key);
+    if (f && f.until > Date.now()) return sendJ(res, 429, { error: "Too many attempts. Try again in a few minutes." });
+    const u = USERS.users.find(x => x.username === name);
+    if (!u || u.active === false || !checkPw(u, b.password || "")) { const n = ((f && f.n) || 0) + 1; FAILS.set(key, { n, until: n >= 5 ? Date.now() + 10 * 60e3 : 0 }); return sendJ(res, 401, { error: "Wrong username or password." }); }
+    FAILS.delete(key); const t = crypto.randomBytes(32).toString("hex"); SESS.set(t, { uid: u.id, exp: Date.now() + TTL });
+    u.lastLogin = new Date().toISOString(); saveUsers(); setCookie(res, req, t, TTL / 1000); return sendJ(res, 200, { user: pubUser(u) });
+  }
+  if (a === "logout" && m === "POST") { const t = cookies(req).mre_sid; if (t) SESS.delete(t); setCookie(res, req, "", 0); return sendJ(res, 200, { ok: true }); }
+  if (a === "me" && m === "GET") return me ? sendJ(res, 200, { user: pubUser(me) }) : sendJ(res, 401, { error: "auth" });
+  if (a === "password" && m === "POST") {
+    if (!me) return sendJ(res, 401, { error: "auth" });
+    const b = await body(req); if (!checkPw(me, b.current || "")) return sendJ(res, 400, { error: "Current password is wrong." });
+    const e = policyErr(b.next); if (e) return sendJ(res, 400, { error: e });
+    if (b.next === b.current) return sendJ(res, 400, { error: "Choose a different password from the current one." });
+    Object.assign(me, hashPw(b.next), { mustChange: false }); saveUsers(); killSessions(me.id, cookies(req).mre_sid); return sendJ(res, 200, { user: pubUser(me) });
+  }
+  return sendJ(res, 404, { error: "not found" });
+}
+
+async function usersRoute(req, res, seg, m, me) {
+  const id = seg[1], u = id && USERS.users.find(x => x.id === id);
+  if (!id && m === "GET") return sendJ(res, 200, { users: USERS.users.map(pubUser), tabs: TABS });
+  if (!id && m === "POST") {
+    const b = await body(req), name = String(b.username || "").trim().toLowerCase();
+    if (!/^[a-z0-9._@-]{3,40}$/.test(name)) return sendJ(res, 400, { error: "Username: 3 to 40 letters, numbers or . _ @ -" });
+    if (USERS.users.some(x => x.username === name)) return sendJ(res, 400, { error: "That username already exists." });
+    let pw = b.password ? String(b.password) : tempPw(); const e = policyErr(pw); if (e) return sendJ(res, 400, { error: e });
+    const n = { id: uid(), username: name, name: String(b.name || name).trim().slice(0, 80), role: b.role === "admin" ? "admin" : "user", ...hashPw(pw), mustChange: true, tabs: cleanTabs(b.tabs), canEdit: !!b.canEdit, active: true, created: new Date().toISOString(), lastLogin: "" };
+    USERS.users.push(n); saveUsers(); return sendJ(res, 200, { user: pubUser(n), tempPassword: pw });
+  }
+  if (!u) return sendJ(res, 404, { error: "User not found." });
+  if (!seg[2] && m === "PUT") {
+    const b = await body(req), role = b.role === "admin" ? "admin" : "user", active = b.active !== false;
+    if (u.id === me.id && (role !== "admin" || !active)) return sendJ(res, 400, { error: "You cannot remove your own admin access or deactivate yourself." });
+    if (u.role === "admin" && (role !== "admin" || !active) && admins().filter(x => x.id !== u.id).length === 0) return sendJ(res, 400, { error: "At least one active admin is required." });
+    u.name = String(b.name || u.name).trim().slice(0, 80); u.role = role; u.tabs = cleanTabs(b.tabs); u.canEdit = !!b.canEdit; u.active = active; if (!active) killSessions(u.id); saveUsers(); return sendJ(res, 200, { user: pubUser(u) });
+  }
+  if (seg[2] === "reset" && m === "POST") {
+    const b = await body(req); let pw = b.password ? String(b.password) : tempPw(); const e = policyErr(pw); if (e) return sendJ(res, 400, { error: e });
+    Object.assign(u, hashPw(pw), { mustChange: true }); killSessions(u.id); saveUsers(); return sendJ(res, 200, { user: pubUser(u), tempPassword: pw });
+  }
+  if (!seg[2] && m === "DELETE") {
+    if (u.id === me.id) return sendJ(res, 400, { error: "You cannot delete yourself." });
+    if (u.role === "admin" && admins().filter(x => x.id !== u.id).length === 0) return sendJ(res, 400, { error: "At least one active admin is required." });
+    USERS.users = USERS.users.filter(x => x.id !== u.id); killSessions(u.id); saveUsers(); return sendJ(res, 200, { ok: true });
+  }
+  return sendJ(res, 404, { error: "not found" });
+}
+
 // ---------- router ----------
 async function route(req, res) {
   const u = new URL(req.url, "http://x"), p = u.pathname;
@@ -157,8 +246,15 @@ async function route(req, res) {
     if (!fs.existsSync(f) || fs.statSync(f).isDirectory()) f = path.join(PUB, "index.html");
     return send(res, 200, fs.readFileSync(f), MIME[path.extname(f)] || "application/octet-stream");
   }
-  const seg = p.slice(5).split("/").filter(Boolean), m = req.method;
+  const seg = p.slice(5).split("/").filter(Boolean), m = req.method, me = sessionUser(req);
   try {
+    if (seg[0] === "auth") return await authRoute(req, res, seg, m, me);
+    if (!me) return send(res, 401, { error: "auth" });
+    if (me.mustChange) return send(res, 403, { error: "change-password" });
+    const admin = me.role === "admin";
+    if (seg[0] === "users") return admin ? await usersRoute(req, res, seg, m, me) : send(res, 403, { error: "Admins only." });
+    if (seg[0] === "connections" && !admin) return send(res, 403, { error: "Admins only." });
+    if (m !== "GET" && !admin && !me.canEdit) return send(res, 403, { error: "Your account is view-only." });
     if (seg[0] === "import") {
       if (m === "GET") return send(res, 200, { targets: Object.fromEntries(Object.entries(IMP.T).map(([k, t]) => [k, { label: t.label, need: t.need, fields: Object.keys(t.fields) }])), log: DB.settings.importLog || [] });
       if (seg[1] === "parse") { const b = await body(req); const f = IMP.readFile(b.name || "file.csv", Buffer.from(b.b64 || "", "base64")); const token = uid(); PARSED.set(token, { ...f, name: b.name }); if (PARSED.size > 5) PARSED.delete(PARSED.keys().next().value);
