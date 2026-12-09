@@ -498,7 +498,7 @@ document.addEventListener("click",e=>{const b=e.target.closest("[data-dl]");if(!
  if(k==="xlsx")dlSave(dlXlsx(d),d.file+".xlsx");else if(k==="csv")dlSave(new Blob(["﻿"+dlCsv(d)],{type:"text/csv;charset=utf-8"}),d.file+".csv");else if(k==="pdf"){const t=b.textContent;b.textContent="Preparing…";b.disabled=true;dlPdf(d).then(bl=>dlSave(bl,d.file+".pdf")).catch(err=>{console.error(err);dlPrint(d.kind==="report")}).finally(()=>{b.textContent=t;b.disabled=false})}});
 
 /* ===== CONFIG: set API_BASE to the API Gateway URL. Empty = runs on in-memory sample data. ===== */
-const CONFIG={API_BASE:location.pathname.replace(/[^/]*$/,"")+"api",ADMIN:true,AUTH_TOKEN:()=>null /* return Cognito JWT */,TILES:"https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",GAP_KM:800,REORDER_DAYS:270,TENDER_DAYS:30};
+const CONFIG={API_BASE:location.pathname.replace(/[^/]*$/,"")+"api",ADMIN:true,AUTH_TOKEN:()=>null /* return Cognito JWT */,TILES:"https://tile.openstreetmap.org/{z}/{x}/{y}.png",GAP_KM:800,REORDER_DAYS:270,TENDER_DAYS:30};
 const day=n=>new Date(Date.now()+n*864e5).toISOString().slice(0,10);
 const ago=d=>Math.round((Date.now()-new Date(d))/864e5);
 
@@ -597,7 +597,7 @@ const km=(a,b)=>{const r=Math.PI/180,h=Math.sin((b.lat-a.lat)*r/2)**2+Math.cos(a
 const locsOf=t=>DB.locations.filter(l=>org(l.orgId).type===t);
 const nearestOf=(p,t)=>locsOf(t).map(l=>({l,d:km(p,l)})).sort((a,b)=>a.d-b.d)[0];
 const opts=t=>DB.orgs.filter(o=>!t||o.type===t).map(o=>[o.id,o.name]);
-let map;function mountMap(pts){if(!window.L)return;if(map)map.remove();map=L.map("map",{worldCopyJump:true}).setView([20,40],2);L.tileLayer(CONFIG.TILES,{attribution:"© OpenStreetMap contributors © CARTO",subdomains:"abcd",maxZoom:19}).addTo(map);
+let map;function mountMap(pts){if(!window.L)return;if(map)map.remove();map=L.map("map",{worldCopyJump:true}).setView([20,40],2);L.tileLayer(CONFIG.TILES,{attribution:"© OpenStreetMap contributors",maxZoom:19,referrerPolicy:"origin"}).addTo(map);
  MK=pts.map(p=>{const m=L.circleMarker([p.lat,p.lng],{radius:p.r||7,color:"#fff",weight:1.5,fillColor:p.color,fillOpacity:.95}).bindPopup(p.label).addTo(map);m._k=p.kind;m._r=p.r||7;return m});if(F.focus)applyFocus(true);else if(pts.length)map.fitBounds(pts.map(p=>[p.lat,p.lng]),{padding:[30,30],maxZoom:5})}
 let MK=[];
 function mapFocus(k){F.focus=F.focus===k?null:k;document.querySelectorAll(".chips .chip[data-k]").forEach(b=>b.classList.toggle("on",b.dataset.k===F.focus));applyFocus()}
