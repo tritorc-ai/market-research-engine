@@ -1,0 +1,5 @@
+data/
+*.log
+node_modules/
+deploy/*.b64
+deploy/*.tar.gz

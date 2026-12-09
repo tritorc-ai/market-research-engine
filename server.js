@@ -1,0 +1,200 @@
+// Local backend for the TRITORC Market Research Engine. No dependencies. Run: node server.js  ->  http://localhost:5177
+// Data lives in ./data/db.json. Secrets live in ./data/secrets.json (this machine only, never sent to the browser).
+const http = require("http"), fs = require("fs"), path = require("path");
+const IMP = require("./import.js"), PARSED = new Map();
+const PORT = +process.env.PORT || 5177, ROOT = __dirname, DATA = process.env.DATA_DIR || path.join(ROOT, "data"), PUB = path.join(ROOT, "public");
+const COLL = ["erpCache", "orgs", "locations", "projects", "signals", "hiring", "watchlist", "rules", "seo", "shipments", "awards", "market"];
+fs.mkdirSync(DATA, { recursive: true });
+
+const rd = (f, d) => { try { return JSON.parse(fs.readFileSync(path.join(DATA, f), "utf8")); } catch { return d; } };
+const wr = (f, v) => { const p = path.join(DATA, f), t = p + ".tmp"; fs.writeFileSync(t, JSON.stringify(v, null, 1)); fs.renameSync(t, p); };
+const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-3);
+
+let DB = rd("db.json", null);
+if (!DB) {
+  DB = { settings: {} }; COLL.forEach(c => DB[c] = []);
+  DB.orgs.push({ id: "me", type: "own", name: "TRITORC", website: "tritorc.com", aliases: "", owner: "", lastOrder: "", spend12: 0, wallet: 0, openQuotes: 0, products: "", lostTo: "" });
+  wr("db.json", DB);
+}
+COLL.forEach(c => DB[c] = DB[c] || []); DB.settings = DB.settings || {};
+const save = () => wr("db.json", DB);
+
+// ---------- secrets ----------
+let SEC = rd("secrets.json", {});
+const hint = v => "••••" + (String(v).length >= 8 ? String(v).slice(-4) : "");
+const SECRET_KEYS = new Set(["key", "secret", "token", "clientSecret", "appSecret", "adsToken", "metaToken", "serpKey", "webhook", "shared"]);
+const sec = id => SEC[id] || (SEC[id] = { vals: {}, secrets: {}, sites: [], test: null });
+function publicConn() {
+  const out = {};
+  for (const [id, s] of Object.entries(SEC)) {
+    const hints = {}; for (const [k, v] of Object.entries(s.secrets || {})) if (v) hints[k] = hint(v);
+    out[id] = { vals: s.vals || {}, hints, sites: (s.sites || []).map(x => ({ id: x.id, name: x.name, url: x.url, keyHint: x.key ? hint(x.key) : "", secretHint: x.secret ? hint(x.secret) : "" })), test: s.test || null };
+  }
+  return out;
+}
+
+// ---------- http helpers ----------
+const send = (res, code, body, type = "application/json") => { res.writeHead(code, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(type === "application/json" ? JSON.stringify(body) : body); };
+const body = req => new Promise(r => { let b = ""; req.on("data", c => b += c); req.on("end", () => { try { r(b ? JSON.parse(b) : {}); } catch { r({}); } }); });
+const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".svg": "image/svg+xml", ".json": "application/json" };
+
+// ---------- connectors ----------
+const dayStr = d => new Date(d).toISOString().slice(0, 10);
+const decode = s => s.replace(/<!\[CDATA\[|\]\]>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/<[^>]+>/g, "").trim();
+async function rss(url) {
+  const r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (market-research-engine)" }, signal: AbortSignal.timeout(15000) });
+  if (!r.ok) throw new Error("Feed answered " + r.status);
+  const x = await r.text(), items = [];
+  for (const m of x.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+    const g = t => (m[1].match(new RegExp("<" + t + "[^>]*>([\\s\\S]*?)</" + t + ">")) || [])[1] || "";
+    items.push({ title: decode(g("title")), link: decode(g("link")), date: g("pubDate") ? dayStr(g("pubDate")) : dayStr(Date.now()), source: decode(g("source")) });
+  }
+  return items;
+}
+const newsUrl = q => "https://news.google.com/rss/search?q=" + encodeURIComponent(q) + "&hl=en-IN&gl=IN&ceid=IN:en";
+function classify(t) {
+  t = t.toLowerCase();
+  if (/tender|rfq|bid\b/.test(t)) return ["Tender", "tender", 5];
+  if (/award|wins|won |contract/.test(t)) return ["Project win", "news", 4];
+  if (/shutdown|turnaround/.test(t)) return ["Shutdown", "news", 4];
+  if (/hiring|recruit|vacanc/.test(t)) return ["Hiring", "news", 3];
+  if (/new plant|facility|expan|opens|inaugurat|investment/.test(t)) return ["Expansion", "news", 4];
+  return ["News mention", "news", 2];
+}
+function addSignals(orgId, items) {
+  const have = new Set(DB.signals.map(s => s.source).filter(Boolean)), out = [];
+  for (const it of items.slice(0, 15)) {
+    if (!it.link || have.has(it.link)) continue;
+    const [type, srcType, fit] = classify(it.title);
+    const s = { id: uid(), orgId, date: it.date, type, title: it.title, source: it.link, srcType, confidence: "likely", valueUsd: 0, fit, status: "new", owner: "", routed: "", firstContact: "" };
+    DB.signals.push(s); out.push(s); have.add(it.link);
+  }
+  if (out.length) save();
+  return out;
+}
+
+async function erpFetch(site, p) {
+  const r = await fetch(site.url.replace(/\/$/, "") + p, { headers: { Authorization: `token ${site.key}:${site.secret}` }, signal: AbortSignal.timeout(30000) });
+  if (!r.ok) throw new Error(`ERP Next answered ${r.status} for ${p.split("?")[0]}`);
+  return (await r.json()).data || [];
+}
+const q = o => encodeURIComponent(JSON.stringify(o));
+async function erpCustomers(lookback) {
+  const sites = (sec("erpnext").sites || []).filter(s => s.url && s.key && s.secret);
+  if (!sites.length) throw new Error("ERP Next is not set up. Add the site in Connections.");
+  const from = new Date(); from.setMonth(from.getMonth() - (lookback || 12)); const f = dayStr(from), byId = {};
+  for (const site of sites) {
+    const cust = await erpFetch(site, `/api/resource/Customer?fields=${q(["name", "customer_name", "owner", "customer_group"])}&limit_page_length=0`);
+    const inv = await erpFetch(site, `/api/resource/Sales Invoice?fields=${q(["customer", "posting_date", "base_net_total", "base_grand_total"])}&filters=${q([["docstatus", "=", 1], ["posting_date", ">=", f]])}&limit_page_length=0`);
+    const quo = await erpFetch(site, `/api/resource/Quotation?fields=${q(["party_name", "status"])}&filters=${q([["docstatus", "=", 1], ["status", "in", ["Open", "Draft"]]])}&limit_page_length=0`).catch(() => []);
+    for (const c of cust) byId[c.name] = byId[c.name] || { erpId: c.name, name: c.customer_name || c.name, owner: "", lastOrder: "", spend12: 0, openQuotes: 0, products: "", lostTo: "" };
+    for (const i of inv) { const r = byId[i.customer]; if (!r) continue; r.spend12 += +i.base_net_total || +i.base_grand_total || 0; if (i.posting_date > r.lastOrder) r.lastOrder = i.posting_date; }
+    for (const x of quo) { const r = byId[x.party_name]; if (r) r.openQuotes++; }
+  }
+  return Object.values(byId).map(r => ({ ...r, spend12: Math.round(r.spend12) }));
+}
+
+const NEEDS = {
+  volza: "Volza is not connected on this machine yet.",
+  palladium: "Palladium has no API on this setup yet. Import its export instead.",
+  projectstoday: "Projects Today has no API on this setup yet. Import its export instead.",
+  semrush: "SEMrush key not set up.", ahrefs: "Ahrefs key not set up.", ai: "Claude key not set up."
+};
+async function connector(name, action, b) {
+  if (name === "crawler" && action === "snapshot") {
+    const o = DB.orgs.find(x => x.id === b.orgId); if (!o) throw new Error("Unknown account");
+    const items = await rss(newsUrl(`"${o.name}"` + (o.website ? "" : "")));
+    return { signals: addSignals(o.id, items) };
+  }
+  if (name === "erpnext" && action === "customers") return { customers: await erpCustomers(b.lookbackMonths) };
+  if (name === "news" && action === "refresh") {
+    let n = 0; for (const o of DB.orgs.filter(x => ["competitor", "customer", "prospect"].includes(x.type))) n += addSignals(o.id, await rss(newsUrl(`"${o.name}"`))).length;
+    return { saved: n };
+  }
+  if (name === "ai" && action === "weekly-brief") {
+    const k = sec("claude").secrets.key; if (!k) throw new Error(NEEDS.ai);
+    const r = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "x-api-key": k, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify({ model: sec("claude").vals.model || "claude-sonnet-5-5", max_tokens: 1200, messages: [{ role: "user", content: "Write a short weekly market brief for a sales team from this data. Plain language, no hype.\n\n" + String(b.text || "").slice(0, 20000) }] }) });
+    const j = await r.json(); if (!r.ok) throw new Error(j.error?.message || "Claude answered " + r.status);
+    return { text: (j.content || []).map(c => c.text).join("") };
+  }
+  throw Object.assign(new Error(NEEDS[name] || `${name}/${action} is not available locally yet.`), { code: 501 });
+}
+
+async function testConn(id) {
+  const s = sec(id);
+  try {
+    if (id === "erpnext") { const site = s.sites.find(x => x.url && x.key && x.secret); if (!site) return { ok: false, message: "No complete site" }; const r = await erpFetch(site, "/api/resource/Customer?limit_page_length=1"); return { ok: true, message: "Connected. Customers readable." }; }
+    if (id === "news") { const f = (s.vals.feeds || "").split(",")[0].trim(); const items = await rss(f || newsUrl("torque wrench")); return { ok: true, message: `Feed readable, ${items.length} items.` }; }
+    if (id === "claude") { const k = s.secrets.key; const r = await fetch("https://api.anthropic.com/v1/models", { headers: { "x-api-key": k, "anthropic-version": "2023-06-01" } }); return { ok: r.ok, message: r.ok ? "Key accepted." : "Key refused (" + r.status + ")" }; }
+  } catch (e) { return { ok: false, message: e.message }; }
+  return { ok: null, message: "Saved. A live test for this service is not built into the local server yet." };
+}
+
+// ---------- reports from real data ----------
+const monday = d => { const x = new Date(d); x.setUTCDate(x.getUTCDate() - ((x.getUTCDay() + 6) % 7)); return dayStr(x); };
+const bKey = (d, g) => g === "day" ? dayStr(d) : g === "week" ? monday(d) : dayStr(d).slice(0, 7) + "-01";
+function reports(m, from, to, g) {
+  const inR = d => d && d >= from && d <= to, map = new Map(), add = (d, v) => { if (inR(d)) map.set(bKey(d, g), (map.get(bKey(d, g)) || 0) + v); };
+  const sg = DB.signals;
+  if (m === "sig") sg.forEach(s => add(s.date, 1));
+  else if (m === "ver") sg.filter(s => ["verified", "sent"].includes(s.status)).forEach(s => add(s.date, 1));
+  else if (m === "sent") sg.filter(s => s.status === "sent").forEach(s => add(s.date, 1));
+  else if (m === "ship") DB.shipments.forEach(s => add(s.date, 1));
+  else if (m === "imp") DB.shipments.forEach(s => add(s.date, +s.valueUsd || 0));
+  else if (m === "cmp") sg.filter(s => (DB.orgs.find(o => o.id === s.orgId) || {}).type === "competitor").forEach(s => add(s.date, 1));
+  else { // snapshot-style measures: one current value
+    const v = m === "proj" ? DB.projects.length : m === "cust" ? DB.orgs.filter(o => o.type === "customer").length : m === "gap" ? DB.orgs.reduce((a, o) => a + Math.max(0, (+o.wallet || 0) - (+o.spend12 || 0)), 0) : 0;
+    return v ? [{ t: bKey(to, g), v }] : [];
+  }
+  return [...map].sort().map(([t, v]) => ({ t, v }));
+}
+
+// ---------- router ----------
+async function route(req, res) {
+  const u = new URL(req.url, "http://x"), p = u.pathname;
+  if (!p.startsWith("/api/")) {
+    let f = path.join(PUB, p === "/" ? "index.html" : p); if (!f.startsWith(PUB)) return send(res, 403, "no", "text/plain");
+    if (!fs.existsSync(f) || fs.statSync(f).isDirectory()) f = path.join(PUB, "index.html");
+    return send(res, 200, fs.readFileSync(f), MIME[path.extname(f)] || "application/octet-stream");
+  }
+  const seg = p.slice(5).split("/").filter(Boolean), m = req.method;
+  try {
+    if (seg[0] === "import") {
+      if (m === "GET") return send(res, 200, { targets: Object.fromEntries(Object.entries(IMP.T).map(([k, t]) => [k, { label: t.label, need: t.need, fields: Object.keys(t.fields) }])), log: DB.settings.importLog || [] });
+      if (seg[1] === "parse") { const b = await body(req); const f = IMP.readFile(b.name || "file.csv", Buffer.from(b.b64 || "", "base64")); const token = uid(); PARSED.set(token, { ...f, name: b.name }); if (PARSED.size > 5) PARSED.delete(PARSED.keys().next().value);
+        const target = IMP.guessTarget(f.headers); return send(res, 200, { token, name: b.name, headers: f.headers, total: f.rows.length, preview: f.rows.slice(0, 5), target, map: IMP.suggest(target, f.headers) }); }
+      if (seg[1] === "suggest") { const b = await body(req), f = PARSED.get(b.token); if (!f) throw new Error("File expired. Choose it again."); return send(res, 200, { map: IMP.suggest(b.target, f.headers) }); }
+      if (seg[1] === "commit") { const b = await body(req), f = PARSED.get(b.token); if (!f) throw new Error("File expired. Choose it again."); const r = IMP.commit(DB, uid, b.target, f.headers, f.rows, b.map || {}, f.name, b.defaults); save(); return send(res, 200, r); }
+    }
+    if (seg[0] === "bootstrap") return send(res, 200, DB);
+    if (seg[0] === "reports") return send(res, 200, reports(u.searchParams.get("metric"), u.searchParams.get("from"), u.searchParams.get("to"), u.searchParams.get("gran") || "day"));
+    if (seg[0] === "changes") { const a = u.searchParams.get("from"), z = u.searchParams.get("to"); return send(res, 200, DB.signals.filter(s => s.date >= a && s.date <= z).map(s => ({ date: s.date, type: s.type, text: s.title, link: s.source }))); }
+    if (seg[0] === "settings" && m === "PUT") { Object.assign(DB.settings, await body(req)); save(); return send(res, 200, DB.settings); }
+    if (seg[0] === "connectors" && m === "POST") return send(res, 200, await connector(seg[1], seg[2], await body(req)));
+    if (seg[0] === "connections") {
+      if (m === "GET" && !seg[1]) return send(res, 200, publicConn());
+      const id = seg[1], s = sec(id);
+      if (m === "POST" && seg[2] === "test") { s.test = { at: new Date().toISOString(), ...await testConn(id) }; s.test.msg = s.test.message; SEC[id] = s; wr("secrets.json", SEC); return send(res, 200, s.test); }
+      if (m === "PUT") {
+        const b = await body(req);
+        if (b.removeSite) s.sites = s.sites.filter(x => x.id !== b.removeSite);
+        else if (b.fields) {
+          const f = b.fields;
+          if (id === "erpnext") { let x = b.site ? s.sites.find(y => y.id === b.site) : null; if (!x) s.sites.push(x = { id: uid() }); ["name", "url"].forEach(k => f[k] && (x[k] = f[k])); ["key", "secret"].forEach(k => f[k] && (x[k] = f[k])); }
+          else for (const [k, v] of Object.entries(f)) { if (SECRET_KEYS.has(k)) { if (v) s.secrets[k] = v; } else s.vals[k] = v; }
+        }
+        s.test = null; wr("secrets.json", SEC); return send(res, 200, publicConn()[id]);
+      }
+      if (m === "DELETE") { delete SEC[id]; wr("secrets.json", SEC); return send(res, 200, { ok: true }); }
+    }
+    const c = seg[0];
+    if (COLL.includes(c)) {
+      if (m === "POST") { const r = { ...(await body(req)), id: uid() }; DB[c].push(r); save(); return send(res, 200, r); }
+      if (m === "PUT") { const r = { ...(await body(req)), id: seg[1] }, i = DB[c].findIndex(x => x.id === seg[1]); i < 0 ? DB[c].push(r) : DB[c][i] = r; save(); return send(res, 200, r); }
+      if (m === "DELETE") { DB[c] = DB[c].filter(x => x.id !== seg[1]); save(); return send(res, 200, { ok: true }); }
+    }
+    send(res, 404, { error: "not found" });
+  } catch (e) { send(res, e.code === 501 ? 501 : 500, { error: e.message }); }
+}
+
+http.createServer((q, s) => { route(q, s).catch(e => send(s, 500, { error: e.message })); }).listen(PORT, process.env.HOST || "127.0.0.1", () => console.log(`Market Research Engine live at http://localhost:${PORT}`));

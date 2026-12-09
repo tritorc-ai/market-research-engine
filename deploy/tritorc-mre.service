@@ -1,0 +1,19 @@
+[Unit]
+Description=TRITORC Market Research Engine
+After=network-online.target
+
+[Service]
+User=tritorc
+WorkingDirectory=/opt/tritorc-mre
+Environment=PORT=5177
+Environment=HOST=127.0.0.1
+Environment=DATA_DIR=/var/lib/tritorc-mre
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/tritorc-mre
+
+[Install]
+WantedBy=multi-user.target
