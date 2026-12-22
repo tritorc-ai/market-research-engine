@@ -100,7 +100,74 @@ const NEEDS = {
   projectstoday: "Projects Today has no API on this setup yet. Import its export instead.",
   semrush: "SEMrush key not set up.", ahrefs: "Ahrefs key not set up.", ai: "Claude key not set up."
 };
-async function connector(name, action, b) {
+// ---------- Ahrefs (API v3, bearer token). Results are cached for 12 hours so refreshing does not burn API units ----------
+const AH_CACHE = new Map();
+async function ahGet(p, params) {
+  const key = sec("ahrefs").secrets.key; if (!key) throw new Error(NEEDS.ahrefs);
+  const url = "https://api.ahrefs.com/v3/" + p + "?" + new URLSearchParams(params);
+  const cacheable = !p.startsWith("subscription-info"), hit = cacheable && AH_CACHE.get(url + "|" + key.slice(-6)); if (hit && Date.now() - hit.at < 12 * 3600e3) return hit.v;
+  const r = await fetch(url, { headers: { Authorization: "Bearer " + key, Accept: "application/json" }, signal: AbortSignal.timeout(30000) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(r.status === 401 || r.status === 403 ? "Ahrefs refused the token (" + r.status + "). Check it is an API v3 token on a plan with API access." : "Ahrefs answered " + r.status + (j.error ? ": " + (j.error.message || j.error) : ""));
+  if (cacheable) AH_CACHE.set(url + "|" + key.slice(-6), { at: Date.now(), v: j }); return j;
+}
+async function ahrefsOverview(domain) {
+  const target = String(domain || "").trim().replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/[\/?#].*$/, ""); if (!target) throw new Error("No domain given");
+  const iso = d => d.toISOString().slice(0, 10), now = new Date(), ago = new Date(now - 30 * 864e5), base = { target, mode: "subdomains" };
+  const [dr, bl, cur, prev] = await Promise.all([
+    ahGet("site-explorer/domain-rating", { target, date: iso(now) }),
+    ahGet("site-explorer/backlinks-stats", { ...base, date: iso(now) }),
+    ahGet("site-explorer/metrics", { ...base, date: iso(now) }),
+    ahGet("site-explorer/metrics", { ...base, date: iso(ago) }).catch(() => null)
+  ]);
+  const t = cur.metrics?.org_traffic || 0, t0 = prev?.metrics?.org_traffic || 0;
+  return { dr: Math.round(dr.domain_rating?.domain_rating || 0), backlinks: bl.metrics?.live || 0, refDomains: bl.metrics?.live_refdomains || 0, traffic: t, kwCount: cur.metrics?.org_keywords || 0, change: t0 ? Math.round((t - t0) / t0 * 1000) / 10 : 0 };
+}
+// Ask Claude is limited to 10 questions per person per day (kept in memory, so a server restart resets it)
+const ASK_LIMIT = 10, ASK_USE = new Map();
+function askUse(me) { const day = dayStr(new Date()), key = (me && me.id || "anon") + "|" + day; if (!ASK_USE.has(key)) { for (const k of ASK_USE.keys()) if (!k.endsWith("|" + day)) ASK_USE.delete(k); ASK_USE.set(key, { n: 0 }); } return ASK_USE.get(key); }
+// Tritorc Content Engine (read-only). Address and key come from Connections, or CE_BASE / CE_TERMINAL_KEY env vars.
+async function ceGet(p) {
+  const c = sec("content"), base = (c.vals.url || process.env.CE_BASE || "https://content.tritorc.com").replace(/\/+$/, ""), key = c.secrets.key || process.env.CE_TERMINAL_KEY;
+  const h = { Accept: "application/json" }; if (key && p !== "health") h.Authorization = "Bearer " + key;
+  const r = await fetch(base + "/api/terminal/" + p, { headers: h, signal: AbortSignal.timeout(30000) });
+  if (r.status === 401 || r.status === 403) throw new Error("Content Engine refused the key (" + r.status + ")");
+  if (!r.ok) throw new Error("Content Engine answered " + r.status);
+  return r.json();
+}
+// Short digest of what the Content Engine knows (recent changes, customer questions, competitor moves, content ideas). Cached 15 minutes; never throws.
+let CE_CACHE = { at: 0, d: null };
+async function ceDigest() {
+  if (CE_CACHE.d && Date.now() - CE_CACHE.at < 15 * 60e3) return CE_CACHE.d;
+  try {
+    const j = await ceGet("content-engine/full?sections=changes,collections"), S = j.sections || {}, col = (S.collections || {}).data || {}, ch = (S.changes || {}).data || [];
+    const d = {
+      at: new Date().toISOString(),
+      changes: ch.slice(0, 20).map(x => ({ date: x.date, type: x.type, text: String(x.text || "").slice(0, 200) })),
+      voc: (col.voc || []).slice().sort((a, b) => (b.count || 0) - (a.count || 0)).slice(0, 14).map(x => ({ topic: x.topic, type: x.type, count: x.count, chg: x.chg, region: x.region })),
+      compAds: (col.compAds || []).slice(0, 6).map(x => ({ comp: x.comp, plat: x.plat, angle: String(x.angle || "").slice(0, 200), regions: x.regions })),
+      compPosts: (col.compPosts || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date))).slice(0, 6).map(x => ({ comp: x.comp, channel: x.channel, title: x.title, date: x.date })),
+      ideas: (col.ideas || []).slice(0, 8).map(x => ({ topic: x.topic, product: x.product, region: x.region, evidence: x.evidence })),
+      counts: Object.fromEntries(Object.entries(col).map(([k, v]) => [k, Array.isArray(v) ? v.length : 0]))
+    };
+    CE_CACHE = { at: Date.now(), d };
+    return d;
+  } catch (e) { return CE_CACHE.d; }
+}
+async function ceText() {
+  const d = await ceDigest(); if (!d) return "";
+  const L = ["", "", "FROM THE CONTENT ENGINE (Tritorc's own marketing data, refreshed " + d.at.slice(0, 16).replace("T", " ") + " UTC; use it alongside the data above)"];
+  if (d.changes.length) { L.push("Recent changes:"); d.changes.forEach(x => L.push("- " + x.date + " [" + x.type + "] " + x.text)); }
+  if (d.voc.length) { L.push("What customers ask about (support, calls):"); d.voc.forEach(x => L.push("- " + x.topic + " (" + x.type + ", " + x.count + " times" + (x.chg ? ", " + (x.chg > 0 ? "+" : "") + x.chg + "%" : "") + ", " + x.region + ")")); }
+  if (d.compAds.length) { L.push("Competitor ads:"); d.compAds.forEach(x => L.push("- " + x.comp + " on " + x.plat + ": " + x.angle)); }
+  if (d.compPosts.length) { L.push("Competitor posts:"); d.compPosts.forEach(x => L.push("- " + x.date + " " + x.comp + " (" + x.channel + "): " + x.title)); }
+  if (d.ideas.length) { L.push("Content ideas the engine suggests:"); d.ideas.forEach(x => L.push("- " + x.topic + (x.evidence ? " (" + x.evidence + ")" : ""))); }
+  return L.join("\n");
+}
+async function connector(name, action, b, me) {
+  if (name === "content" && action === "digest") { const d = await ceDigest(); if (!d) throw new Error("Content Engine is not reachable or the key is missing. Check Connections."); return d; }
+  if (name === "content" && ["health", "summary", "full"].includes(action)) return await ceGet(action === "health" ? "health" : action === "summary" ? "content-engine" : "content-engine/full");
+  if (name === "ahrefs" && action === "domain-overview") return await ahrefsOverview(b.domain);
   if (name === "crawler" && action === "snapshot") {
     const o = DB.orgs.find(x => x.id === b.orgId); if (!o) throw new Error("Unknown account");
     const items = await rss(newsUrl(`"${o.name}"` + (o.website ? "" : "")));
@@ -111,11 +178,28 @@ async function connector(name, action, b) {
     let n = 0; for (const o of DB.orgs.filter(x => ["competitor", "customer", "prospect"].includes(x.type))) n += addSignals(o.id, await rss(newsUrl(`"${o.name}"`))).length;
     return { saved: n };
   }
+  if (name === "ai" && action === "ask-status") { const u = askUse(me); return { used: u.n, limit: ASK_LIMIT, left: Math.max(0, ASK_LIMIT - u.n) }; }
+  if (name === "ai" && action === "ask") {
+    const k = sec("claude").secrets.key; if (!k) throw new Error(NEEDS.ai);
+    const question = String(b.question || "").trim().slice(0, 2000); if (!question) throw new Error("Type a question first.");
+    const u = askUse(me); if (u.n >= ASK_LIMIT) throw Object.assign(new Error("You have used your " + ASK_LIMIT + " questions for today. It resets tomorrow."), { code: 429 });
+    const hist = (Array.isArray(b.history) ? b.history : []).filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim()).slice(-8).map(m => ({ role: m.role, content: m.content.slice(0, 4000) }));
+    while (hist.length && hist[0].role !== "user") hist.shift();
+    const msgs = []; for (const m of hist) { if (msgs.length && msgs[msgs.length - 1].role === m.role) msgs[msgs.length - 1].content += "\n" + m.content; else msgs.push(m); }
+    if (msgs.length && msgs[msgs.length - 1].role === "user") msgs.pop();
+    msgs.push({ role: "user", content: question });
+    u.n++; // counted before the call so parallel clicks cannot skip the limit; given back if Claude fails
+    try {
+      const r = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "x-api-key": k, "anthropic-version": "2023-06-01", "content-type": "application/json" }, signal: AbortSignal.timeout(60000), body: JSON.stringify({ model: sec("claude").vals.model || "claude-sonnet-5-5", max_tokens: 1000, system: "You are the analyst inside Tritorc's Market Research Engine, chatting with a colleague. Answer using ONLY the data below, which is what they see on screen. Be concrete: name companies, figures and dates from the data. If the data does not contain the answer, say so plainly and say what data would. Keep it short and conversational: a few short paragraphs or simple '- ' bullet lists, no headings, bold only for key names or numbers. Money in the data is in US dollars.\n\nDATA\n" + String(b.context || "").slice(0, 30000) + await ceText(), messages: msgs }) });
+      const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error?.message || "Claude answered " + r.status);
+      return { text: (j.content || []).map(c => c.text).join(""), used: u.n, limit: ASK_LIMIT, left: Math.max(0, ASK_LIMIT - u.n) };
+    } catch (e) { u.n = Math.max(0, u.n - 1); throw e; }
+  }
   if (name === "ai" && action === "weekly-brief") {
     const k = sec("claude").secrets.key; if (!k) throw new Error(NEEDS.ai);
-    const r = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "x-api-key": k, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify({ model: sec("claude").vals.model || "claude-sonnet-5-5", max_tokens: 1200, messages: [{ role: "user", content: "Write a short weekly market brief for a sales team from this data. Plain language, no hype.\n\n" + String(b.text || "").slice(0, 20000) }] }) });
+    const r = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "x-api-key": k, "anthropic-version": "2023-06-01", "content-type": "application/json" }, signal: AbortSignal.timeout(90000), body: JSON.stringify({ model: sec("claude").vals.model || "claude-sonnet-5-5", max_tokens: 2500, messages: [{ role: "user", content: "Write a short weekly market brief for a sales team from this data. Plain language, no hype. Use short sections with plain headings and '- ' bullets. Do not use markdown symbols such as #, ** or *. Include a short section called From the Content Engine when that data is present. Finish every sentence.\n\n" + String(b.text || "").slice(0, 20000) + await ceText() }] }) });
     const j = await r.json(); if (!r.ok) throw new Error(j.error?.message || "Claude answered " + r.status);
-    return { text: (j.content || []).map(c => c.text).join("") };
+    return { text: (j.content || []).map(c => c.text).join(""), cut: j.stop_reason === "max_tokens" };
   }
   throw Object.assign(new Error(NEEDS[name] || `${name}/${action} is not available locally yet.`), { code: 501 });
 }
@@ -124,7 +208,9 @@ async function testConn(id) {
   const s = sec(id);
   try {
     if (id === "erpnext") { const site = s.sites.find(x => x.url && x.key && x.secret); if (!site) return { ok: false, message: "No complete site" }; const r = await erpFetch(site, "/api/resource/Customer?limit_page_length=1"); return { ok: true, message: "Connected. Customers readable." }; }
+    if (id === "content") { const h = await ceGet("health"); await ceGet("content-engine"); return { ok: true, message: "Connected. " + (h.collections ?? "?") + " collections, key accepted." }; }
     if (id === "news") { const f = (s.vals.feeds || "").split(",")[0].trim(); const items = await rss(f || newsUrl("torque wrench")); return { ok: true, message: `Feed readable, ${items.length} items.` }; }
+    if (id === "ahrefs") { const j = await ahGet("subscription-info/limits-and-usage", {}); const u = j.limits_and_usage || j; return { ok: true, message: "Token accepted." + (u.subscription ? " Plan: " + u.subscription + "." : "") + (u.units_limit_workspace != null ? " Units used " + (u.units_usage_workspace ?? 0) + " of " + u.units_limit_workspace + "." : "") }; }
     if (id === "claude") { const k = s.secrets.key; const r = await fetch("https://api.anthropic.com/v1/models", { headers: { "x-api-key": k, "anthropic-version": "2023-06-01" } }); return { ok: r.ok, message: r.ok ? "Key accepted." : "Key refused (" + r.status + ")" }; }
   } catch (e) { return { ok: false, message: e.message }; }
   return { ok: null, message: "Saved. A live test for this service is not built into the local server yet." };
@@ -266,7 +352,7 @@ async function route(req, res) {
     if (seg[0] === "reports") return send(res, 200, reports(u.searchParams.get("metric"), u.searchParams.get("from"), u.searchParams.get("to"), u.searchParams.get("gran") || "day"));
     if (seg[0] === "changes") { const a = u.searchParams.get("from"), z = u.searchParams.get("to"); return send(res, 200, DB.signals.filter(s => s.date >= a && s.date <= z).map(s => ({ date: s.date, type: s.type, text: s.title, link: s.source }))); }
     if (seg[0] === "settings" && m === "PUT") { Object.assign(DB.settings, await body(req)); save(); return send(res, 200, DB.settings); }
-    if (seg[0] === "connectors" && m === "POST") return send(res, 200, await connector(seg[1], seg[2], await body(req)));
+    if (seg[0] === "connectors" && m === "POST") return send(res, 200, await connector(seg[1], seg[2], await body(req), me));
     if (seg[0] === "connections") {
       if (m === "GET" && !seg[1]) return send(res, 200, publicConn());
       const id = seg[1], s = sec(id);

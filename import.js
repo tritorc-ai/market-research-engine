@@ -41,7 +41,7 @@ function parseXlsx(buf) {
     return { name: xe(m[1]), file: "xl/" + t.replace(/^\/?(xl\/)?/, "") };
   });
   if (!sheets.length) sheets.push({ name: "Sheet1", file: "xl/worksheets/sheet1.xml" });
-  let best = [];
+  const all = [];
   for (const sh of sheets) {
     const x = txt(sh.file); if (!x) continue; const rows = [];
     for (const rm of x.matchAll(/<row [^>]*>([\s\S]*?)<\/row>/g)) {
@@ -55,9 +55,13 @@ function parseXlsx(buf) {
       }
       if (row.some(c => c !== undefined && c !== "")) rows.push(Array.from(row, c => c === undefined ? "" : c));
     }
-    if (rows.length > best.length) best = rows; // use the biggest sheet
+    if (rows.length) all.push(rows);
   }
-  return best;
+  // use the biggest sheet, and append rows from other sheets that have the same header row (e.g. a file split by month)
+  const best = all.slice().sort((a, b) => b.length - a.length)[0] || [], sig = JSON.stringify(best[0] || []);
+  const out = best.slice();
+  for (const rows of all) if (rows !== best && JSON.stringify(rows[0]) === sig) out.push(...rows.slice(1));
+  return out;
 }
 
 function readFile(name, buf) {
@@ -123,12 +127,12 @@ function guessTarget(headers) {
 // ---------- value cleaning ----------
 const num = v => { if (v === "" || v == null) return 0; const s = String(v).trim(); const m = /m(illion)?\b/i.test(s) ? 1e6 : 1; const n = parseFloat(s.replace(/[^0-9.\-]/g, "")); return isFinite(n) ? n * m : 0; };
 const MON = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
-function date(v) {
+function date(v, mdy) {
   if (v === "" || v == null) return ""; const s = String(v).trim();
   if (/^\d{5}(\.\d+)?$/.test(s)) return new Date(Math.round((+s - 25569) * 864e5)).toISOString().slice(0, 10); // Excel serial
   let m = s.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/); if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
   m = s.match(/^(\d{1,2})[-\/. ]([A-Za-z]{3})[a-z]*[-\/. ,]*(\d{2,4})/); if (m) return `${m[3].length === 2 ? "20" + m[3] : m[3]}-${String(MON[m[2].toLowerCase()] || 1).padStart(2, "0")}-${m[1].padStart(2, "0")}`;
-  m = s.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2,4})/); if (m) return `${m[3].length === 2 ? "20" + m[3] : m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`; // day first
+  m = s.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2,4})/); if (m) { const [dd, mm] = mdy ? [m[2], m[1]] : [m[1], m[2]]; return `${m[3].length === 2 ? "20" + m[3] : m[3]}-${mm.padStart(2, "0")}-${dd.padStart(2, "0")}`; } // day first unless the file's own values prove month first
   m = s.match(/^([A-Za-z]{3})[a-z]*[ ,.-]+(\d{1,2})[ ,.-]+(\d{4})/); if (m) return `${m[3]}-${String(MON[m[1].toLowerCase()] || 1).padStart(2, "0")}-${m[2].padStart(2, "0")}`;
   const d = new Date(s); return isNaN(d) ? "" : d.toISOString().slice(0, 10);
 }
@@ -141,14 +145,19 @@ function commit(DB, uid, target, headers, rows, map, file, defaults) {
   const t = T[target]; if (!t) throw new Error("Unknown target");
   const miss = t.need.filter(n => !map[n]); if (miss.length) throw new Error("Pick a column for: " + miss.join(", "));
   const idx = Object.fromEntries(Object.entries(map).filter(([, h]) => h).map(([f, h]) => [f, headers.indexOf(h)]).filter(([, i]) => i >= 0));
+  const MILL = /million|\bmn\b|\(m\)|\bmm\b/i, SCALED = new Set(["value", "valueUsd", "importUsd", "ourUsd", "wallet", "spend12"]);
+  const scale = {}; for (const [f, i] of Object.entries(idx)) if (SCALED.has(f) && MILL.test(headers[i])) scale[f] = true; // header says "USD million" etc.
+  const mdyCol = {}; // a date column is month-first only if its own values prove it (a second part above 12 and a first part never above 12)
+  for (const f of DATEF) if (idx[f] !== undefined) { let a = false, b = false; for (const row of rows) { const m = String(row[idx[f]] ?? "").match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.]\d{2,4}/); if (m) { if (+m[1] > 12) a = true; if (+m[2] > 12) b = true; } } mdyCol[f] = b && !a; }
   const coll = DB[target], keyOf = r => t.dedupe.map(k => String(r[k] ?? "").toLowerCase().trim()).join("|");
   const orgByName = n => DB.orgs.find(o => o.name.toLowerCase() === String(n).toLowerCase().trim() || String(o.aliases || "").toLowerCase().split(",").map(x => x.trim()).includes(String(n).toLowerCase().trim()));
   const ensureOrg = (n, type) => { n = String(n || "").trim(); if (!n) return ""; let o = orgByName(n); if (!o) { o = { id: uid(), type, name: n, website: "", aliases: "", owner: "", lastOrder: "", spend12: 0, wallet: 0, openQuotes: 0, products: "", lostTo: "" }; DB.orgs.push(o); r.newOrgs++; } return o.id; };
   const r = { added: 0, skipped: 0, updated: 0, newOrgs: 0, bad: 0 };
   const seen = new Map(coll.map((x, i) => [target === "signals" ? (x.title || "").toLowerCase() + "|" + ((DB.orgs.find(o => o.id === x.orgId) || {}).name || "").toLowerCase() : keyOf(x), i]));
+  const existing = new Set(seen.keys());
   for (const row of rows) {
     const rec = {};
-    for (const [f, i] of Object.entries(idx)) { const v = row[i]; rec[f] = NUMF.has(f) ? num(v) : DATEF.has(f) ? date(v) : String(v ?? "").trim(); }
+    for (const [f, i] of Object.entries(idx)) { const v = row[i]; rec[f] = NUMF.has(f) ? (scale[f] && !/m(illion)?\b/i.test(String(v)) ? num(v) * 1e6 : num(v)) : DATEF.has(f) ? date(v, mdyCol[f]) : String(v ?? "").trim(); }
     for (const [k, v] of Object.entries(defaults)) if (rec[k] === undefined || rec[k] === "") rec[k] = v;
     if (target === "projects" && !idx.stage) rec.stage = rec.tenderClose ? "tender" : "planning";
     if (!t.need.every(n => rec[n] !== "" && rec[n] != null)) { r.bad++; continue; }
@@ -166,8 +175,22 @@ function commit(DB, uid, target, headers, rows, map, file, defaults) {
     let k;
     if (target === "projects") { k = out._k; delete out._k; } else if (target === "signals") k = (out.title || "").toLowerCase() + "|" + ((DB.orgs.find(o => o.id === out.orgId) || {}).name || "").toLowerCase(); else k = keyOf(out);
     if (target === "projects") { /* existing key uses customer name */ }
-    const hit = target === "projects" ? coll.findIndex(x => [x.name, (DB.orgs.find(o => o.id === x.customerId) || {}).name || "", x.country].map(y => String(y).toLowerCase().trim()).join("|") === k) : seen.get(k);
-    if (hit !== undefined && hit >= 0) { r.skipped++; continue; }
+    let hit = target === "projects" ? coll.findIndex(x => [x.name, (DB.orgs.find(o => o.id === x.customerId) || {}).name || "", x.country].map(y => String(y).toLowerCase().trim()).join("|") === k) : seen.get(k);
+    if (target === "shipments" && hit !== undefined && !existing.has(k)) hit = undefined; // identical rows inside one file are real repeat shipments, only rows already saved count as duplicates
+    if (hit !== undefined && hit >= 0) {
+      // already there: refresh it with any newer, non-empty values from this file (keys and untouched fields stay as they are)
+      if (target !== "shipments" && target !== "signals") {
+        const cur = coll[hit]; let ch = false;
+        for (const f of Object.keys(idx)) {
+          if (t.dedupe.includes(f) || f === "customer" || f === "company") continue;
+          let nv = rec[f]; if (f === "stage") nv = stage(nv);
+          if (nv === "" || nv == null || nv === 0 || cur[f] === nv) continue;
+          cur[f] = nv; ch = true;
+        }
+        if (ch) { r.updated++; continue; }
+      }
+      r.skipped++; continue;
+    }
     out.id = uid(); coll.push(out); seen.set(k, coll.length - 1); r.added++;
   }
   DB.settings.importLog = [{ at: new Date().toISOString(), file, target, ...r }, ...(DB.settings.importLog || [])].slice(0, 30);
