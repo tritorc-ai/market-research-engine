@@ -255,7 +255,7 @@ if (!USERS || !USERS.users || !USERS.users.length) {
   try { fs.writeFileSync(path.join(DATA, "ADMIN-TEMP-PASSWORD.txt"), `username: admin\ntemporary password: ${t}\nYou must change it at first sign-in. Delete this file after.\n`, { mode: 0o600 }); } catch {}
   console.log("First run: admin account created. Temporary password is in " + path.join(DATA, "ADMIN-TEMP-PASSWORD.txt"));
 }
-const pubUser = u => ({ id: u.id, username: u.username, name: u.name, role: u.role, mustChange: !!u.mustChange, tabs: u.role === "admin" ? TABS : (u.tabs || []), canEdit: u.role === "admin" || !!u.canEdit, active: u.active !== false, lastLogin: u.lastLogin || "", created: u.created || "" });
+const pubUser = u => ({ id: u.id, username: u.username, name: u.name, email: u.email || "", role: u.role, mustChange: !!u.mustChange, tabs: u.role === "admin" ? TABS : (u.tabs || []), canEdit: u.role === "admin" || !!u.canEdit, active: u.active !== false, lastLogin: u.lastLogin || "", created: u.created || "" });
 const SESS = new Map(), FAILS = new Map(), TTL = 12 * 3600e3;
 const cookies = req => Object.fromEntries((req.headers.cookie || "").split(";").map(c => c.trim().split(/=(.*)/s).slice(0, 2)).filter(x => x[0]));
 function sessionUser(req) {
@@ -272,8 +272,34 @@ const sendJ = (res, code, b) => send(res, code, b);
 const cleanTabs = t => Array.isArray(t) ? t.filter(x => TABS.includes(x)) : [];
 const admins = () => USERS.users.filter(u => u.role === "admin" && u.active !== false);
 
+// Email sign-in codes (otp.js), sent through Brevo. Needs BREVO_API_KEY and AUTH_SENDER_EMAIL (several separated by commas are tried in order);
+// without them the sign-in page shows only the password. A code from the person's own inbox stands in for a temporary password.
+const SENDERS = String(process.env.AUTH_SENDER_EMAIL || "").split(",").map(x => x.trim()).filter(Boolean);
+async function codeMail(to, m) {
+  let err;
+  for (const email of SENDERS) try {
+    const r = await fetch("https://api.brevo.com/v3/smtp/email", { method: "POST", headers: { "api-key": process.env.BREVO_API_KEY, "content-type": "application/json", accept: "application/json" }, signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({ sender: { name: "TRITORC", email }, to: [{ email: to }], subject: m.subject, htmlContent: m.html, textContent: m.text, tags: ["tritorc-sign-in"] }) });
+    if (r.ok) return; err = new Error("Brevo HTTP " + r.status);
+  } catch (e) { err = e; }
+  throw err;
+}
+const OTP = require("./otp.js")({ app: "TRITORC Market Research Engine", users: () => USERS.users, active: u => u.active !== false, ready: () => !!process.env.BREVO_API_KEY && SENDERS.length > 0, mail: codeMail });
+const viaCode = req => (SESS.get(cookies(req).mre_sid) || {}).via === "otp";
+const asUser = (u, byCode) => byCode ? { ...pubUser(u), mustChange: false } : pubUser(u);
+
 async function authRoute(req, res, seg, m, me) {
   const a = seg[1];
+  if (a === "otp") {
+    if (!seg[2] && m === "GET") return sendJ(res, 200, { on: OTP.on() });
+    if (seg[2] === "send" && m === "POST") { const b = await body(req), r = OTP.send(b.email, clientIp(req)); return sendJ(res, r.status, r.body); }
+    if (seg[2] === "verify" && m === "POST") {
+      const b = await body(req), r = OTP.verify(b.email, b.code, clientIp(req)); if (!r.user) return sendJ(res, r.status, { error: r.error });
+      const t = crypto.randomBytes(32).toString("hex"); SESS.set(t, { uid: r.user.id, exp: Date.now() + TTL, via: "otp" });
+      r.user.lastLogin = new Date().toISOString(); saveUsers(); setCookie(res, req, t, TTL / 1000); return sendJ(res, 200, { user: asUser(r.user, true) });
+    }
+    return sendJ(res, 404, { error: "not found" });
+  }
   if (a === "login" && m === "POST") {
     const b = await body(req), name = String(b.username || "").trim().toLowerCase(), key = clientIp(req) + "|" + name, f = FAILS.get(key);
     if (f && f.until > Date.now()) return sendJ(res, 429, { error: "Too many attempts. Try again in a few minutes." });
@@ -283,7 +309,7 @@ async function authRoute(req, res, seg, m, me) {
     u.lastLogin = new Date().toISOString(); saveUsers(); setCookie(res, req, t, TTL / 1000); return sendJ(res, 200, { user: pubUser(u) });
   }
   if (a === "logout" && m === "POST") { const t = cookies(req).mre_sid; if (t) SESS.delete(t); setCookie(res, req, "", 0); return sendJ(res, 200, { ok: true }); }
-  if (a === "me" && m === "GET") return me ? sendJ(res, 200, { user: pubUser(me) }) : sendJ(res, 401, { error: "auth" });
+  if (a === "me" && m === "GET") return me ? sendJ(res, 200, { user: asUser(me, viaCode(req)) }) : sendJ(res, 401, { error: "auth" });
   if (a === "password" && m === "POST") {
     if (!me) return sendJ(res, 401, { error: "auth" });
     const b = await body(req); if (!checkPw(me, b.current || "")) return sendJ(res, 400, { error: "Current password is wrong." });
@@ -301,8 +327,9 @@ async function usersRoute(req, res, seg, m, me) {
     const b = await body(req), name = String(b.username || "").trim().toLowerCase();
     if (!/^[a-z0-9._@-]{3,40}$/.test(name)) return sendJ(res, 400, { error: "Username: 3 to 40 letters, numbers or . _ @ -" });
     if (USERS.users.some(x => x.username === name)) return sendJ(res, 400, { error: "That username already exists." });
+    const em = OTP.check(b.email); if (em.error) return sendJ(res, 400, { error: em.error });
     let pw = b.password ? String(b.password) : tempPw(); const e = policyErr(pw); if (e) return sendJ(res, 400, { error: e });
-    const n = { id: uid(), username: name, name: String(b.name || name).trim().slice(0, 80), role: b.role === "admin" ? "admin" : "user", ...hashPw(pw), mustChange: true, tabs: cleanTabs(b.tabs), canEdit: !!b.canEdit, active: true, created: new Date().toISOString(), lastLogin: "" };
+    const n = { id: uid(), username: name, name: String(b.name || name).trim().slice(0, 80), email: em.email, role: b.role === "admin" ? "admin" : "user", ...hashPw(pw), mustChange: true, tabs: cleanTabs(b.tabs), canEdit: !!b.canEdit, active: true, created: new Date().toISOString(), lastLogin: "" };
     USERS.users.push(n); saveUsers(); return sendJ(res, 200, { user: pubUser(n), tempPassword: pw });
   }
   if (!u) return sendJ(res, 404, { error: "User not found." });
@@ -310,6 +337,7 @@ async function usersRoute(req, res, seg, m, me) {
     const b = await body(req), role = b.role === "admin" ? "admin" : "user", active = b.active !== false;
     if (u.id === me.id && (role !== "admin" || !active)) return sendJ(res, 400, { error: "You cannot remove your own admin access or deactivate yourself." });
     if (u.role === "admin" && (role !== "admin" || !active) && admins().filter(x => x.id !== u.id).length === 0) return sendJ(res, 400, { error: "At least one active admin is required." });
+    if (b.email != null) { const em = OTP.check(b.email, u.id); if (em.error) return sendJ(res, 400, { error: em.error }); u.email = em.email; }
     u.name = String(b.name || u.name).trim().slice(0, 80); u.role = role; u.tabs = cleanTabs(b.tabs); u.canEdit = !!b.canEdit; u.active = active; if (!active) killSessions(u.id); saveUsers(); return sendJ(res, 200, { user: pubUser(u) });
   }
   if (seg[2] === "reset" && m === "POST") {
@@ -336,7 +364,7 @@ async function route(req, res) {
   try {
     if (seg[0] === "auth") return await authRoute(req, res, seg, m, me);
     if (!me) return send(res, 401, { error: "auth" });
-    if (me.mustChange) return send(res, 403, { error: "change-password" });
+    if (me.mustChange && !viaCode(req)) return send(res, 403, { error: "change-password" });
     const admin = me.role === "admin";
     if (seg[0] === "users") return admin ? await usersRoute(req, res, seg, m, me) : send(res, 403, { error: "Admins only." });
     if (seg[0] === "connections" && !admin) return send(res, 403, { error: "Admins only." });
