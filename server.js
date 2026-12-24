@@ -272,19 +272,10 @@ const sendJ = (res, code, b) => send(res, code, b);
 const cleanTabs = t => Array.isArray(t) ? t.filter(x => TABS.includes(x)) : [];
 const admins = () => USERS.users.filter(u => u.role === "admin" && u.active !== false);
 
-// Email sign-in codes (otp.js), sent through Brevo. Needs BREVO_API_KEY and AUTH_SENDER_EMAIL (several separated by commas are tried in order);
-// without them the sign-in page shows only the password. A code from the person's own inbox stands in for a temporary password.
-const SENDERS = String(process.env.AUTH_SENDER_EMAIL || "").split(",").map(x => x.trim()).filter(Boolean);
-async function codeMail(to, m) {
-  let err;
-  for (const email of SENDERS) try {
-    const r = await fetch("https://api.brevo.com/v3/smtp/email", { method: "POST", headers: { "api-key": process.env.BREVO_API_KEY, "content-type": "application/json", accept: "application/json" }, signal: AbortSignal.timeout(20000),
-      body: JSON.stringify({ sender: { name: "TRITORC", email }, to: [{ email: to }], subject: m.subject, htmlContent: m.html, textContent: m.text, tags: ["tritorc-sign-in"] }) });
-    if (r.ok) return; err = new Error("Brevo HTTP " + r.status);
-  } catch (e) { err = e; }
-  throw err;
-}
-const OTP = require("./otp.js")({ app: "TRITORC Market Research Engine", users: () => USERS.users, active: u => u.active !== false, ready: () => !!process.env.BREVO_API_KEY && SENDERS.length > 0, mail: codeMail });
+// Email sign-in codes (otp.js), sent from the Outlook mailbox by SMTP with its password (mail.js). Until that is set up the sign-in page
+// shows only the password. A code from the person's own inbox stands in for a temporary password.
+const MAIL = require("./mail.js");
+const OTP = require("./otp.js")({ app: "TRITORC Market Research Engine", users: () => USERS.users, active: u => u.active !== false, ready: MAIL.ready, mail: MAIL.send });
 const viaCode = req => (SESS.get(cookies(req).mre_sid) || {}).via === "otp";
 const asUser = (u, byCode) => byCode ? { ...pubUser(u), mustChange: false } : pubUser(u);
 

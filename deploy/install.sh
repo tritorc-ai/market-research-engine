@@ -7,7 +7,7 @@ SRC=${1:-/tmp/mre}
 id tritorc >/dev/null 2>&1 || useradd -r -m -d /opt/tritorc-home -s /usr/sbin/nologin tritorc
 install -d -o tritorc -g tritorc /opt/tritorc-mre /var/lib/tritorc-mre
 rm -rf /opt/tritorc-mre/public
-cp -r "$SRC"/server.js "$SRC"/import.js "$SRC"/otp.js "$SRC"/public /opt/tritorc-mre/
+cp -r "$SRC"/server.js "$SRC"/import.js "$SRC"/otp.js "$SRC"/mail.js "$SRC"/public /opt/tritorc-mre/
 chown -R tritorc:tritorc /opt/tritorc-mre /var/lib/tritorc-mre; chmod 700 /var/lib/tritorc-mre
 cp "$SRC/deploy/tritorc-mre.service" /etc/systemd/system/tritorc-mre.service
 systemctl daemon-reload && systemctl enable tritorc-mre && systemctl restart tritorc-mre

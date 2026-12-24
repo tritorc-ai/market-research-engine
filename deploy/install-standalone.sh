@@ -7,7 +7,7 @@ CERT=/etc/letsencrypt/live/13-206-242-123.sslip.io
 [ -f $CERT/fullchain.pem ] || { echo "cert not found"; exit 1; }
 id mre >/dev/null 2>&1 || useradd -r -m -d /var/lib/mre -s /usr/sbin/nologin mre
 install -d -o mre -g mre /opt/mre-app /var/lib/mre/data
-rm -rf /opt/mre-app/public; cp -r $SRC/server.js $SRC/import.js $SRC/otp.js $SRC/public /opt/mre-app/; chown -R mre:mre /opt/mre-app
+rm -rf /opt/mre-app/public; cp -r $SRC/server.js $SRC/import.js $SRC/otp.js $SRC/mail.js $SRC/public /opt/mre-app/; chown -R mre:mre /opt/mre-app
 [ -n "$DB" ] && install -o mre -g mre -m 600 "$DB" /var/lib/mre/data/db.json
 cat > /etc/systemd/system/mre.service <<'U'
 [Unit]
@@ -19,7 +19,7 @@ WorkingDirectory=/opt/mre-app
 Environment=PORT=5177
 Environment=HOST=127.0.0.1
 Environment=DATA_DIR=/var/lib/mre/data
-# optional: BREVO_API_KEY and AUTH_SENDER_EMAIL turn on email sign-in codes
+# the Outlook mailbox for sign-in codes; set it with: sudo mre-mail-password
 EnvironmentFile=-/etc/mre/mail.env
 ExecStart=/usr/bin/node server.js
 Restart=always
@@ -30,6 +30,7 @@ ReadWritePaths=/var/lib/mre
 [Install]
 WantedBy=multi-user.target
 U
+install -m 755 $SRC/deploy/mre-mail-password /usr/local/sbin/mre-mail-password
 systemctl daemon-reload && systemctl enable --now mre && systemctl restart mre
 if [ ! -f /etc/nginx/mre.htpasswd ]; then
   PW=$(openssl rand -base64 12 | tr -d '/+=' | head -c 14)
