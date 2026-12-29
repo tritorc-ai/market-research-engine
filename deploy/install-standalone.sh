@@ -7,7 +7,7 @@ CERT=/etc/letsencrypt/live/13-206-242-123.sslip.io
 [ -f $CERT/fullchain.pem ] || { echo "cert not found"; exit 1; }
 id mre >/dev/null 2>&1 || useradd -r -m -d /var/lib/mre -s /usr/sbin/nologin mre
 install -d -o mre -g mre /opt/mre-app /var/lib/mre/data
-rm -rf /opt/mre-app/public; cp -r $SRC/server.js $SRC/import.js $SRC/otp.js $SRC/mail.js $SRC/public /opt/mre-app/; chown -R mre:mre /opt/mre-app
+rm -rf /opt/mre-app/public; cp -r $SRC/server.js $SRC/import.js $SRC/terminal.js $SRC/otp.js $SRC/mail.js $SRC/public /opt/mre-app/; chown -R mre:mre /opt/mre-app
 [ -n "$DB" ] && install -o mre -g mre -m 600 "$DB" /var/lib/mre/data/db.json
 cat > /etc/systemd/system/mre.service <<'U'
 [Unit]

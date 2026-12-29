@@ -2,6 +2,7 @@
 // Data lives in ./data/db.json. Secrets live in ./data/secrets.json (this machine only, never sent to the browser).
 const http = require("http"), fs = require("fs"), path = require("path");
 const IMP = require("./import.js"), PARSED = new Map();
+const { terminal } = require("./terminal.js");
 const PORT = +process.env.PORT || 5177, ROOT = __dirname, DATA = process.env.DATA_DIR || path.join(ROOT, "data"), PUB = path.join(ROOT, "public");
 const COLL = ["erpCache", "orgs", "locations", "projects", "signals", "hiring", "watchlist", "rules", "seo", "shipments", "awards", "market"];
 fs.mkdirSync(DATA, { recursive: true });
@@ -351,6 +352,7 @@ async function route(req, res) {
     if (!fs.existsSync(f) || fs.statSync(f).isDirectory()) f = path.join(PUB, "index.html");
     return send(res, 200, fs.readFileSync(f), MIME[path.extname(f)] || "application/octet-stream");
   }
+  if (p.startsWith("/api/terminal/")) return send(res, ...terminal(req, p, { DB, SEC, COLL, key: process.env.MRE_TERMINAL_KEY }));
   const seg = p.slice(5).split("/").filter(Boolean), m = req.method, me = sessionUser(req);
   try {
     if (seg[0] === "auth") return await authRoute(req, res, seg, m, me);
